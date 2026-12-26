@@ -20,6 +20,15 @@ android {
     buildFeatures { compose = true }
     testOptions { unitTests.isIncludeAndroidResources = true }   // testes de tela e banco rodam na JVM (Robolectric)
 }
+// Android usado pelos testes: baixado (e guardado em cache) pelo Gradle, em vez de pelo Robolectric durante a execução
+val robolectricAndroid: Configuration by configurations.creating
+val prepareRobolectric by tasks.registering(Copy::class) { from(robolectricAndroid); into(layout.buildDirectory.dir("robolectric")) }
+tasks.withType<Test>().configureEach {
+    dependsOn(prepareRobolectric)
+    systemProperty("robolectric.offline", "true")
+    systemProperty("robolectric.dependency.dir", layout.buildDirectory.dir("robolectric").get().asFile.path)
+    maxHeapSize = "2g"
+}
 ksp { arg("room.schemaLocation", "$projectDir/schemas") }
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
@@ -39,6 +48,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     testImplementation("org.robolectric:robolectric:4.14.1")
+    robolectricAndroid("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7") { isTransitive = false }
     testImplementation("androidx.test:core:1.6.1")
     testImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
