@@ -1,0 +1,47 @@
+name: Comparação visual
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  comparar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Desenhar as telas nas duas versões
+        run: |
+          git worktree add ../antes ${{ vars.VISUAL_BASE || 'cde8dbf' }}
+          cp NekoMusic/app/build.gradle.kts ../antes/NekoMusic/app/build.gradle.kts
+          cp NekoMusic/settings.gradle.kts ../antes/NekoMusic/settings.gradle.kts
+          rm -rf ../antes/NekoMusic/app/src/test && mkdir -p ../antes/NekoMusic/app/src/test/java/br/neko/music
+          cp NekoMusic/app/src/test/java/br/neko/music/VisualSnapshots.kt ../antes/NekoMusic/app/src/test/java/br/neko/music/
+          (cd ../antes/NekoMusic && gradle testDebugUnitTest --tests '*VisualSnapshots*' -i > /tmp/antes.log 2>&1 || (grep -E "e: file|Exception|at br.neko|VISUAL" /tmp/antes.log | head -30; exit 1))
+          (cd ../antes/NekoMusic && mv app/build/visual /tmp/antes && gradle testDebugUnitTest --rerun-tasks --tests '*VisualSnapshots*' > /dev/null 2>&1; mv app/build/visual /tmp/antes2)
+          (cd NekoMusic && gradle testDebugUnitTest --tests '*VisualSnapshots*' -i > /tmp/depois.log 2>&1 || (grep -E "e: file|Exception|at br.neko|VISUAL" /tmp/depois.log | head -30; exit 1))
+          mv NekoMusic/app/build/visual /tmp/depois
+      - name: Comparar ponto a ponto
+        run: |
+          pip install -q pillow numpy
+          python3 - <<'P'
+          import os,numpy as np
+          from PIL import Image
+          a,c,b='/tmp/antes','/tmp/antes2','/tmp/depois'
+          def d(x,y):
+              x=np.asarray(Image.open(x).convert('RGBA')).astype(int);y=np.asarray(Image.open(y).convert('RGBA')).astype(int)
+              if x.shape!=y.shape: return -1,0,None
+              e=np.abs(x-y).max(2); r=np.argwhere(e>0); return int((e>0).sum()),int(e.max()),(None if len(r)==0 else (r.min(0).tolist(),r.max(0).tolist()))
+          same=0; names=sorted(set(os.listdir(a))|set(os.listdir(b)))
+          for f in names:
+              if not(os.path.exists(f'{a}/{f}') and os.path.exists(f'{b}/{f}')): print('VISUAL falta',f); continue
+              r=d(f'{a}/{f}',f'{b}/{f}'); k=d(f'{a}/{f}',f'{c}/{f}') if os.path.exists(f'{c}/{f}') else None
+              colors=len(np.unique(np.asarray(Image.open(f'{b}/{f}').convert('RGB')).reshape(-1,3),axis=0))
+              if r[0]==0: same+=1
+              if r[0] or colors<20: print('VISUAL',f,'diferenca',r,'| antiga x antiga',k,'| cores',colors)
+          print(f'VISUAL {same} de {len(names)} telas identicas')
+          P

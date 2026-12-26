@@ -13,7 +13,9 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = android.app.Application::class)
 class AppLaunchTest {
-    @Test fun opensRecreatesAndCloses() {
+    @Test(timeout = 120_000) fun opensRecreatesAndCloses() {
+        // Animações contínuas: o relógio de quadros fica parado, senão a espera do teste nunca termina
+        org.robolectric.shadows.ShadowChoreographer.setPaused(true)
         val app = RuntimeEnvironment.getApplication()
         // O serviço não responde neste ambiente: serve também para conferir que a tela funciona sem o player conectado
         shadowOf(app).declareComponentUnbindable(android.content.ComponentName(app, br.neko.music.player.PlaybackService::class.java))
