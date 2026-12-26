@@ -1,4 +1,16 @@
-# NEKO MUSIC (v0.7.0)
+# NEKO MUSIC (v0.15.0)
+
+## Onde está cada coisa
+- `media/` varredura da biblioteca, filtro do WhatsApp e capas · `player/` serviço, fila, erros e retomada · `audio/` equalizador
+- `library/` mantém favoritos, playlists e histórico ligados às músicas certas · `data/` banco (Room)
+- `transfer/` pacotes .nekomusic · `wrapped/` retrospectiva · `vault/` senha do cofre · `presentation/` telas, temas e animações
+
+## Testes
+`./gradlew testDebugUnitTest`. O workflow "Verificar" roda os testes e compila em cada pull request, sem publicar nada.
+O workflow "Criar APK" roda os testes antes de compilar: se algum falhar, o APK não é publicado.
+
+---
+As seções abaixo são o histórico das versões.
 
 ## Como compilar
 1. Android Studio (Ladybug ou mais novo) → File > Open → pasta `NekoMusic`.
@@ -55,3 +67,10 @@ Estado vem de PlayerViewModel.playbackActive (playWhenReady + READY/BUFFERING). 
 - audio/EqModel.kt: 7 bandas (60, 150, 400, 1k, 2,4k, 6k, 15k), presets e mapeamento p/ as bandas físicas do aparelho (interpolação em escala log).
 - Tela: espectro colorido real, 9 presets, 7 faders metálicos (-12..+12 dB), botão giratório de PREAMP, ON/OFF e RESET. Configurações persistentes.
 - Acesso: ícone de sliders na barra superior do player.
+
+## v0.15.0 — Correções da auditoria (sem mudanças visuais)
+- Rolagem e toques: `blockTouchesBehind` não consome mais os eventos (cancelava arrastes lentos).
+- Pacotes: nomes internos neutros, faixas ilegíveis são puladas e o pacote é conferido antes de ser anunciado como pronto.
+- Importação/exportação em `TransferViewModel`: não param ao recriar a tela, e o cancelamento vale no meio de um arquivo.
+- Banco na versão 3 (`song_identity`): favoritos, playlists e histórico seguem a música quando o Android muda os números.
+- Erros de reprodução tratados no serviço, com limite; última fila salva para o botão do fone.
