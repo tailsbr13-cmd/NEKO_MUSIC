@@ -28,6 +28,7 @@ tasks.withType<Test>().configureEach {
     systemProperty("robolectric.offline", "true")
     systemProperty("robolectric.dependency.dir", layout.buildDirectory.dir("robolectric").get().asFile.path)
     maxHeapSize = "2g"
+    testLogging { exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }   // o log do CI mostra o motivo da falha
 }
 ksp { arg("room.schemaLocation", "$projectDir/schemas") }
 dependencies {
