@@ -1,0 +1,36 @@
+name: Verificar
+
+# Compila e roda os testes em cada pull request. Não publica nada.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verificar:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.9" }
+      - name: Testes unitários
+        working-directory: NekoMusic
+        run: gradle testDebugUnitTest --stacktrace
+      - name: Compilar APK debug
+        if: always()
+        working-directory: NekoMusic
+        run: gradle assembleDebug --stacktrace
+      - name: Resultados
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resultados
+          path: |
+            NekoMusic/app/build/reports/tests
+            NekoMusic/app/build/test-results
+            NekoMusic/app/schemas
+            NekoMusic/app/build/outputs/apk/debug/*.apk
