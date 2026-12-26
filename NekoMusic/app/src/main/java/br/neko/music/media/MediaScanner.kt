@@ -64,7 +64,9 @@ class MediaScanner(private val ctx: Context) {
         val proj = arrayOf(
             MediaStore.Video.Media._ID, MediaStore.Video.Media.TITLE, MediaStore.Video.Media.ARTIST,
             MediaStore.Video.Media.DURATION, MediaStore.Video.Media.DATA, MediaStore.Video.Media.DATE_ADDED,
+            MediaStore.Video.Media.DATE_MODIFIED, MediaStore.Video.Media.SIZE,
         )
+        val checked = HashMap<String, Any?>(audioCheck.all); val seen = HashMap<String, String>()
         ctx.contentResolver.query(coll, proj, "${MediaStore.Video.Media.MIME_TYPE} = ? AND ${MediaStore.Video.Media.DURATION} > 0",
             arrayOf("video/mp4"), null)?.use { c ->
             while (c.moveToNext()) {
@@ -72,7 +74,12 @@ class MediaScanner(private val ctx: Context) {
                 val path = c.str(MediaStore.Video.Media.DATA)
                 if (out.containsKey(path.ifEmpty { "v$id" })) continue
                 val uri = ContentUris.withAppendedId(coll, id)
-                if (!hasAudioTrack(uri)) continue
+                // Abrir o vídeo é caro: o resultado vale enquanto o arquivo não mudar (data e tamanho)
+                val stamp = "${c.long(MediaStore.Video.Media.DATE_MODIFIED)}:${c.long(MediaStore.Video.Media.SIZE)}:"
+                val saved = checked["$id"] as? String
+                val hasAudio = if (saved != null && saved.startsWith(stamp)) saved.endsWith("1") else hasAudioTrack(uri) ?: continue
+                seen["$id"] = stamp + if (hasAudio) "1" else "0"
+                if (!hasAudio) continue
                 out[path.ifEmpty { "v$id" }] = Song(
                     id = id, uri = uri,
                     title = c.str(MediaStore.Video.Media.TITLE).ifBlank { path.substringAfterLast('/').substringBeforeLast('.') },
@@ -83,14 +90,18 @@ class MediaScanner(private val ctx: Context) {
                 )
             }
         }
+        if (seen != checked) audioCheck.edit().clear().apply { seen.forEach { (k, v) -> putString(k, v) } }.apply()
     }
 
-    private fun hasAudioTrack(uri: android.net.Uri): Boolean {
+    private val audioCheck by lazy { ctx.getSharedPreferences("neko_mp4", Context.MODE_PRIVATE) }
+
+    /** null = não foi possível abrir agora (não guarda o resultado; tenta de novo na próxima varredura). */
+    private fun hasAudioTrack(uri: android.net.Uri): Boolean? {
         val r = MediaMetadataRetriever()
         return try {
             r.setDataSource(ctx, uri)
             r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO) == "yes"
-        } catch (e: Exception) { false } finally { runCatching { r.release() } }
+        } catch (e: Exception) { null } finally { runCatching { r.release() } }
     }
 
     /** Quando DATA vem vazio (Android 10+), monta o caminho com RELATIVE_PATH + nome (necessário para o filtro de pastas). */

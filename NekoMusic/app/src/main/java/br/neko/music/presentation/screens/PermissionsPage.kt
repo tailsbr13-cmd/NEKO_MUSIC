@@ -37,10 +37,16 @@ import br.neko.music.presentation.theme.Neko
 
 private enum class PermState(val label: String) { OK("Permitida"), DENIED("Não permitida"), ATTENTION("Necessita de atenção") }
 
-private fun Context.activity(): Activity? { var c: Context? = this; while (c is ContextWrapper) { if (c is Activity) return c; c = c.baseContext }; return null }
+internal fun Context.activity(): Activity? { var c: Context? = this; while (c is ContextWrapper) { if (c is Activity) return c; c = c.baseContext }; return null }
 private fun Context.has(p: String) = ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
 
-private fun Context.openAppSettings() = startActivity(
+/** true quando a leitura da biblioteca foi negada e o Android não vai mais mostrar o pedido. */
+internal fun Context.libraryBlocked(): Boolean {
+    val p = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_AUDIO else Manifest.permission.READ_EXTERNAL_STORAGE
+    return !has(p) && activity()?.shouldShowRequestPermissionRationale(p) == false
+}
+
+internal fun Context.openAppSettings() = startActivity(
     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
 
 /** Categoria PERMISSÕES: status claro de cada acesso e atalho para a solicitação do Android ou para as configurações do sistema. */

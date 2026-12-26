@@ -15,7 +15,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 
-data class ExportResult(val file: File, val displayName: String, val count: Int, val skipped: Int, val bytes: Long, val originalBytes: Long)
+data class ExportResult(val file: File, val displayName: String, val count: Int, val skipped: Int, val bytes: Long, val originalBytes: Long, val unreadable: List<String>)
 
 object PackageExporter {
     /** Faixas que podem ir no pacote: áudio real (não vídeo MP4) com extensão compatível. */
@@ -46,13 +46,13 @@ object PackageExporter {
             }
         }
         val byKey = HashMap<String, Song>().also { m -> usable.forEach { m.putIfAbsent("${it.albumId}|${it.album}", it) } }
-        val original = try {
+        val written = try {
             PackageWriter.write(out, clean, tracks,
                 coverFor = { k -> byKey[k]?.let { s -> runBlocking { CoverLoader.load(ctx, s, 512) }?.let { b -> ByteArrayOutputStream().also { o -> b.compress(Bitmap.CompressFormat.JPEG, 85, o) }.toByteArray() } } },
                 isCancelled = { !ctxJob.isActive }, onProgress = onProgress)
         } catch (e: PackageException) { throw e }
-        catch (e: java.io.IOException) { out.delete(); throw PackageException("Falha ao gravar o pacote: ${e.message ?: "erro de armazenamento"}") }
-        ExportResult(out, out.name, usable.size, songs.size - usable.size, out.length(), original)
+        catch (e: java.io.IOException) { throw PackageException("Falha ao gravar o pacote: ${e.message ?: "erro de armazenamento"}") }
+        ExportResult(out, out.name, written.written, songs.size - usable.size, out.length(), written.originalBytes, written.skipped)
     }
 
     private fun Song.sizeGuess(ctx: Context): Long = runCatching {

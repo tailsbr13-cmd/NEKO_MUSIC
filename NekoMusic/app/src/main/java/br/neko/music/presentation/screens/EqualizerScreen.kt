@@ -28,7 +28,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -44,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import br.neko.music.audio.EqModel
 import br.neko.music.audio.EqPreset
@@ -74,9 +74,10 @@ fun EqualizerScreen(vm: PlayerViewModel, onBack: () -> Unit) {
     var micGranted by remember { mutableStateOf(Permissions.hasMic(ctx)) }
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { micGranted = it }
     // O visualizador é compartilhado com o player (contagem de usuários): abrir/fechar esta tela não afeta a reprodução
-    DisposableEffect(sessionId, micGranted) {
-        sessionId?.let { vm.visualizer.start(ctx, it) }
-        onDispose { vm.visualizer.stop() }
+    LifecycleStartEffect(sessionId, micGranted) {
+        val id = sessionId
+        if (id != null) vm.visualizer.start(ctx, id)
+        onStopOrDispose { if (id != null) vm.visualizer.stop() }
     }
 
     Column(

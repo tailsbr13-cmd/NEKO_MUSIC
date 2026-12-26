@@ -8,21 +8,24 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
+import br.neko.music.media.ImportedCovers
 import android.media.MediaScannerConnection
 import java.io.File
-import java.io.OutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 enum class Dup { NONE, EXISTING, IN_PACKAGE }
 data class ImportItem(val track: PkgTrack, val dup: Dup)
 class ImportPlan(val pkg: OpenPackage, val items: List<ImportItem>) {
+    /** Faixas já gravadas por completo; continua valendo se a importação for interrompida no meio. */
+    @Volatile var imported = 0
     val name get() = pkg.manifest.name
     val newItems get() = items.filter { it.dup == Dup.NONE }
     val dupCount get() = items.count { it.dup != Dup.NONE }
-    val totalBytes get() = items.sumOf { it.track.size }
     fun neededBytes(includeDups: Boolean) = items.filter { includeDups || it.dup == Dup.NONE }.sumOf { it.track.size }
 }
 data class ImportProgress(val phase: String, val done: Int, val total: Int, val fraction: Float)
@@ -33,7 +36,6 @@ object PackageImporter {
     private val SAFETY = 32L * 1024 * 1024
 
     private fun importDir(ctx: Context) = File(ctx.cacheDir, "import").apply { mkdirs() }
-    fun coversDir(ctx: Context) = File(ctx.filesDir, "imported_covers").apply { mkdirs() }
     fun clearCache(ctx: Context) { runCatching { importDir(ctx).listFiles()?.forEach { it.delete() } } }
 
     /** Copia o arquivo escolhido para o cache (com progresso), valida o pacote e procura repetidas. Nada é gravado na biblioteca. */
@@ -101,73 +103,83 @@ object PackageImporter {
      * é removido e a faixa conta como erro. Nada existente é alterado ou apagado, e nomes iguais nunca sobrescrevem.
      */
     suspend fun runImport(ctx: Context, plan: ImportPlan, includeDuplicates: Boolean, onProgress: (ImportProgress) -> Unit): ImportSummary = withContext(Dispatchers.IO) {
-        val chosen = plan.items.filter { includeDuplicates || it.dup == Dup.NONE }
-        val skipped = plan.items.size - chosen.size
-        val need = chosen.sumOf { it.track.size }
-        val free = if (Build.VERSION.SDK_INT >= 29) Environment.getExternalStorageDirectory().usableSpace else musicRoot().usableSpace
-        if (free < need + SAFETY) throw PackageException("Espaço insuficiente: são necessários ${NekoPackage.humanSize(need)} livres para importar.")
-        val failed = ArrayList<String>(); var ok = 0
-        val doneUris = ArrayList<Uri>()
-        val scanPaths = ArrayList<String>()
-        chosen.forEachIndexed { i, item ->
-            currentCoroutineContext().ensureActive()
-            val t = item.track
-            onProgress(ImportProgress("Importando ${t.title}", i, chosen.size, i.toFloat() / chosen.size))
-            try {
-                val finalName = if (Build.VERSION.SDK_INT >= 29) insertQ(ctx, plan.pkg, t) { onProgress(ImportProgress("Importando ${t.title}", i, chosen.size, (i + it.toFloat() / t.size) / chosen.size)) }
-                else insertLegacy(plan.pkg, t, scanPaths) { onProgress(ImportProgress("Importando ${t.title}", i, chosen.size, (i + it.toFloat() / t.size) / chosen.size)) }
-                saveCover(ctx, plan.pkg, t, finalName)
-                ok++
-            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-            catch (e: PackageException) { failed += "${t.title}: ${e.message}" }
-            catch (e: Exception) { failed += "${t.title}: ${e.message ?: "erro ao gravar"}" }
-        }
-        if (Build.VERSION.SDK_INT < 29 && scanPaths.isNotEmpty()) MediaScannerConnection.scanFile(ctx, scanPaths.toTypedArray(), null, null)
-        plan.pkg.close(); clearCache(ctx)
-        ImportSummary(plan.items.size, ok, skipped, failed)
+        try {
+            val chosen = plan.items.filter { includeDuplicates || it.dup == Dup.NONE }
+            val skipped = plan.items.size - chosen.size
+            val need = chosen.sumOf { it.track.size }
+            val free = if (Build.VERSION.SDK_INT >= 29) Environment.getExternalStorageDirectory().usableSpace else musicRoot().usableSpace
+            if (free < need + SAFETY) throw PackageException("Espaço insuficiente: são necessários ${NekoPackage.humanSize(need)} livres para importar.")
+            val failed = ArrayList<String>(); var ok = 0
+            val job = currentCoroutineContext()
+            val cancelled = { !job.isActive }
+            chosen.forEachIndexed { i, item ->
+                job.ensureActive()
+                val t = item.track
+                onProgress(ImportProgress("Importando ${t.title}", i, chosen.size, i.toFloat() / chosen.size))
+                try {
+                    var last = 0L
+                    val report = { n: Long ->
+                        val now = System.nanoTime()
+                        if (now - last > 100_000_000L) { last = now; onProgress(ImportProgress("Importando ${t.title}", i, chosen.size, (i + n.toFloat() / t.size) / chosen.size)) }
+                    }
+                    val finalPath = if (Build.VERSION.SDK_INT >= 29) insertQ(ctx, plan.pkg, t, cancelled, report) else insertLegacy(ctx, plan.pkg, t, cancelled, report)
+                    saveCover(ctx, plan.pkg, t, finalPath)
+                    plan.imported = ++ok
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: PackageException) { failed += "${t.title}: ${e.message}" }
+                catch (e: Exception) { failed += "${t.title}: ${e.message ?: "erro ao gravar"}" }
+            }
+            ImportSummary(plan.items.size, ok, skipped, failed)
+        } finally { cancel(ctx, plan) }   // fecha o pacote e apaga o temporário também em erro ou cancelamento
     }
 
     fun cancel(ctx: Context, plan: ImportPlan?) { runCatching { plan?.pkg?.close() }; clearCache(ctx) }
 
     private fun musicRoot() = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
 
-    private fun insertQ(ctx: Context, pkg: OpenPackage, t: PkgTrack, onBytes: (Long) -> Unit): String {
+    /** Tipo que o próprio Android associa à extensão; assim ele não acrescenta outra extensão ao nome (ex.: .opus, .3gp). */
+    private fun mimeOf(t: PkgTrack): String =
+        MimeTypeMap.getSingleton().getMimeTypeFromExtension(NekoPackage.extOf(t.fileName))?.takeIf { it.startsWith("audio/") } ?: t.mime
+
+    /** Devolve o caminho final do arquivo (o MediaStore pode renomear para "nome (1).mp3" em vez de sobrescrever). */
+    private fun insertQ(ctx: Context, pkg: OpenPackage, t: PkgTrack, isCancelled: () -> Boolean, onBytes: (Long) -> Unit): String {
         val cr = ctx.contentResolver
         val name = NekoPackage.displayName(t.fileName)
         val values = ContentValues().apply {
-            put(MediaStore.Audio.Media.DISPLAY_NAME, name); put(MediaStore.Audio.Media.MIME_TYPE, t.mime)
+            put(MediaStore.Audio.Media.DISPLAY_NAME, name); put(MediaStore.Audio.Media.MIME_TYPE, mimeOf(t))
             put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/$FOLDER")
             put(MediaStore.Audio.Media.TITLE, t.title); put(MediaStore.Audio.Media.ARTIST, t.artist); put(MediaStore.Audio.Media.ALBUM, t.album)
             put(MediaStore.Audio.Media.IS_PENDING, 1)
         }
         val uri = cr.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values) ?: throw PackageException("O Android recusou criar o arquivo.")
         try {
-            (cr.openOutputStream(uri, "w") ?: throw PackageException("Não foi possível gravar o arquivo.")).use { pkg.extract(t, it, onBytes) }
+            (cr.openOutputStream(uri, "w") ?: throw PackageException("Não foi possível gravar o arquivo.")).use { pkg.extract(t, it, isCancelled, onBytes) }
             cr.update(uri, ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) }, null, null)
         } catch (e: Throwable) { runCatching { cr.delete(uri, null, null) }; throw e }
-        // o MediaStore pode renomear (name (1).mp3) para não sobrescrever; usa o nome final
-        return cr.query(uri, arrayOf(MediaStore.Audio.Media.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: name
+        return runCatching { cr.query(uri, arrayOf(MediaStore.Audio.Media.DATA), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } }.getOrNull().orEmpty()
     }
 
-    private fun insertLegacy(pkg: OpenPackage, t: PkgTrack, scan: MutableList<String>, onBytes: (Long) -> Unit): String {
+    private fun insertLegacy(ctx: Context, pkg: OpenPackage, t: PkgTrack, isCancelled: () -> Boolean, onBytes: (Long) -> Unit): String {
         val dir = File(musicRoot(), FOLDER)
         if (!dir.isDirectory && !dir.mkdirs()) throw PackageException("Não foi possível criar a pasta $FOLDER (verifique a permissão de armazenamento).")
         val clean = NekoPackage.displayName(t.fileName)
         var f = File(dir, clean); var n = 1
         while (f.exists()) { f = File(dir, "${clean.substringBeforeLast('.')} ($n).${NekoPackage.extOf(clean)}"); n++ }
-        try { f.outputStream().use { pkg.extract(t, it, onBytes) } } catch (e: Throwable) { f.delete(); throw e }
-        scan += f.absolutePath
-        return f.name
+        try { f.outputStream().use { pkg.extract(t, it, isCancelled, onBytes) } } catch (e: Throwable) { f.delete(); throw e }
+        // registra já: se a importação for interrompida depois, esta faixa continua aparecendo na biblioteca
+        MediaScannerConnection.scanFile(ctx, arrayOf(f.absolutePath), null, null)
+        return f.absolutePath
     }
 
     /** Guarda a capa do pacote (validada) para o CoverLoader usar quando o arquivo não tiver capa incorporada. */
-    private fun saveCover(ctx: Context, pkg: OpenPackage, t: PkgTrack, finalName: String) {
+    private fun saveCover(ctx: Context, pkg: OpenPackage, t: PkgTrack, finalPath: String) {
+        if (finalPath.isEmpty()) return
         runCatching {
             val bytes = pkg.coverBytes(t) ?: return
             val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, o)
             if (o.outWidth <= 0 || o.outHeight <= 0 || o.outWidth > 4096 || o.outHeight > 4096) return
-            File(coversDir(ctx), "$finalName.jpg").writeBytes(bytes)
+            ImportedCovers.fileFor(ctx, finalPath).apply { parentFile?.mkdirs() }.writeBytes(bytes)
         }
     }
 }

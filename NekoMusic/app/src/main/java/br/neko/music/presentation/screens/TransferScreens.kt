@@ -33,18 +33,24 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import br.neko.music.media.ImportedCovers
 import br.neko.music.media.Song
 import br.neko.music.player.PlayerViewModel
 import br.neko.music.presentation.components.CoverArt
 import br.neko.music.presentation.components.formatTime
 import br.neko.music.presentation.theme.Neko
 import br.neko.music.transfer.*
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import java.io.File
 
 enum class TransferSub { HOME, EXPORT, IMPORT }
+
+/** Executa [action] ao SAIR da tela, mas não quando ela só está sendo recriada (modo escuro, idioma, tamanho da fonte). */
+@Composable
+private fun OnLeave(action: () -> Unit) {
+    val ctx = LocalContext.current
+    DisposableEffect(Unit) { onDispose { if ((ctx as? android.app.Activity)?.isChangingConfigurations != true) action() } }
+}
 
 @Composable
 private fun KeepScreenOn(on: Boolean) {
@@ -82,15 +88,8 @@ private fun TransferCard(icon: androidx.compose.ui.graphics.vector.ImageVector, 
 }
 
 // ------------------------------------------------------------------ exportar
-private sealed interface ExportState {
-    data object Select : ExportState
-    data class Working(val p: WriteProgress?) : ExportState
-    data class Done(val r: ExportResult) : ExportState
-    data class Error(val msg: String) : ExportState
-}
-
 @Composable
-fun ExportPage(vm: PlayerViewModel) {
+fun ExportPage(vm: PlayerViewModel, transfer: TransferViewModel = viewModel()) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val all by vm.songs.collectAsStateWithLifecycle()
@@ -98,8 +97,8 @@ fun ExportPage(vm: PlayerViewModel) {
     var query by rememberSaveable { mutableStateOf("") }
     var selected by remember { mutableStateOf(setOf<String>()) }
     var name by rememberSaveable { mutableStateOf("Minha Coleção") }
-    var state by remember { mutableStateOf<ExportState>(ExportState.Select) }
-    var job by remember { mutableStateOf<Job?>(null) }
+    val state by transfer.exportState.collectAsStateWithLifecycle()
+    OnLeave { transfer.leaveExport() }
     val filtered = remember(songs, query) {
         val q = query.trim().lowercase()
         if (q.isEmpty()) songs else songs.filter { it.title.lowercase().contains(q) || it.artist.lowercase().contains(q) || it.album.lowercase().contains(q) }
@@ -117,14 +116,7 @@ fun ExportPage(vm: PlayerViewModel) {
     fun start() {
         val chosen = songs.filter { it.key in selected }
         if (chosen.isEmpty()) return
-        state = ExportState.Working(null)
-        job = scope.launch {
-            state = try {
-                ExportState.Done(PackageExporter.export(ctx, name, chosen) { p -> state = ExportState.Working(p) })
-            } catch (e: CancellationException) { ExportState.Select }
-            catch (e: PackageException) { ExportState.Error(e.message ?: "Falha na exportação.") }
-            catch (e: Exception) { ExportState.Error("Falha na exportação: ${e.message ?: "erro inesperado"}") }
-        }
+        transfer.startExport(name, chosen)
     }
 
     when (val s = state) {
@@ -137,7 +129,7 @@ fun ExportPage(vm: PlayerViewModel) {
             Spacer(Modifier.height(10.dp))
             Text(if (p == null) "Preparando…" else "${p.done} de ${p.total} · ${p.title}", color = Neko.SteelGray, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Spacer(Modifier.height(24.dp))
-            NekoButton("Cancelar") { job?.cancel() }
+            NekoButton("Cancelar") { transfer.cancelExport() }
         }
         is ExportState.Done -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Exportação concluída!", color = Neko.Cyan, fontWeight = FontWeight.Bold, fontSize = 20.sp)
@@ -149,17 +141,18 @@ fun ExportPage(vm: PlayerViewModel) {
                 if (saved < 1) Text("MP3, AAC e similares já são comprimidos, então o pacote fica do tamanho do original. A qualidade nunca é reduzida.", color = Neko.SteelGray, fontSize = 12.sp, lineHeight = 16.sp)
             }
             if (s.r.skipped > 0) Text("${s.r.skipped} ignoradas (formato não compatível).", color = Neko.SteelGray, fontSize = 13.sp)
+            if (s.r.unreadable.isNotEmpty()) Text("${s.r.unreadable.size} ignoradas (arquivo vazio ou ilegível): " + s.r.unreadable.take(3).joinToString(", ") + if (s.r.unreadable.size > 3) "…" else "", color = Neko.SteelGray, fontSize = 13.sp)
             NekoButton("Compartilhar", modifier = Modifier.fillMaxWidth()) {
                 runCatching { ctx.startActivity(PackageExporter.shareIntent(ctx, s.r.file)) }
                     .onFailure { android.widget.Toast.makeText(ctx, "Nenhum app disponível para compartilhar.", android.widget.Toast.LENGTH_SHORT).show() }
             }
             OutlinedButton({ saveLauncher.launch(s.r.displayName) }, Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = RoundedCornerShape(8.dp)) { Text("Salvar no aparelho", color = Neko.Cyan) }
-            TextButton({ state = ExportState.Select }) { Text("Voltar à seleção", color = Neko.SteelGray) }
+            TextButton({ transfer.resetExport() }) { Text("Voltar à seleção", color = Neko.SteelGray) }
         }
         is ExportState.Error -> Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Não foi possível exportar", color = Neko.IceWhite, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(s.msg, color = Neko.SteelGray)
-            NekoButton("Voltar") { state = ExportState.Select }
+            NekoButton("Voltar") { transfer.resetExport() }
         }
         // Tudo (campos, contador e músicas) fica dentro de UMA lista rolável: não há mais altura fixa competindo com a lista,
         // então em telas baixas / fonte grande / teclado aberto (ex.: Moto G8) a lista sempre pode rolar.
@@ -207,41 +200,20 @@ private fun SelectRow(song: Song, checked: Boolean, onToggle: () -> Unit) {
 }
 
 // ------------------------------------------------------------------ importar
-private sealed interface ImportState {
-    data object Idle : ImportState
-    data class Busy(val p: ImportProgress, val importing: Boolean) : ImportState
-    data class Review(val plan: ImportPlan) : ImportState
-    data class Done(val s: ImportSummary) : ImportState
-    data class Error(val msg: String) : ImportState
-}
-
 @Composable
-fun ImportPage(vm: PlayerViewModel) {
+fun ImportPage(vm: PlayerViewModel, transfer: TransferViewModel = viewModel()) {
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var state by remember { mutableStateOf<ImportState>(ImportState.Idle) }
-    var job by remember { mutableStateOf<Job?>(null) }
+    val state by transfer.importState.collectAsStateWithLifecycle()
     var includeDups by remember { mutableStateOf(false) }
     var pendingPlan by remember { mutableStateOf<ImportPlan?>(null) }
     KeepScreenOn(state is ImportState.Busy)
-    DisposableEffect(Unit) { onDispose { if (state !is ImportState.Done) PackageImporter.cancel(ctx, (state as? ImportState.Review)?.plan) } }
+    OnLeave { transfer.leaveImport() }
 
-    fun runImport(plan: ImportPlan) {
-        state = ImportState.Busy(ImportProgress("Preparando…", 0, 0, 0f), true)
-        job = scope.launch {
-            state = try {
-                val s = PackageImporter.runImport(ctx, plan, includeDups) { p -> state = ImportState.Busy(p, true) }
-                vm.refresh()   // só atualiza a biblioteca; nada é tocado automaticamente
-                ImportState.Done(s)
-            } catch (e: CancellationException) { PackageImporter.cancel(ctx, plan); vm.refresh(); ImportState.Idle }
-            catch (e: PackageException) { ImportState.Error(e.message ?: "Falha na importação.") }
-            catch (e: Exception) { ImportState.Error("Falha na importação: ${e.message ?: "erro inesperado"}") }
-        }
-    }
+    fun runImport(plan: ImportPlan) = transfer.startImport(plan, includeDups) { vm.refresh(changed = true) }   // só atualiza a biblioteca; nada toca sozinho
 
     val writePerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val p = pendingPlan; pendingPlan = null
-        if (granted && p != null) runImport(p) else if (p != null) state = ImportState.Error("Sem permissão para gravar em Música. Conceda o acesso ao armazenamento e tente de novo.")
+        if (granted && p != null) runImport(p) else if (p != null) transfer.importDenied(p)
     }
     fun requestImport(plan: ImportPlan) {
         if (Build.VERSION.SDK_INT < 29 && ContextCompat.checkSelfPermission(ctx, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
@@ -250,16 +222,7 @@ fun ImportPage(vm: PlayerViewModel) {
     }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            state = ImportState.Busy(ImportProgress("Lendo o arquivo…", 0, 0, 0f), false)
-            job = scope.launch {
-                state = try {
-                    ImportState.Review(PackageImporter.analyze(ctx, uri) { p -> state = ImportState.Busy(p, false) })
-                } catch (e: CancellationException) { PackageImporter.clearCache(ctx); ImportState.Idle }
-                catch (e: PackageException) { ImportState.Error(e.message ?: "Arquivo inválido.") }
-                catch (e: Exception) { PackageImporter.clearCache(ctx); ImportState.Error("Não foi possível ler o arquivo: ${e.message ?: "erro inesperado"}") }
-            }
-        }
+        if (uri != null) transfer.analyze(uri)
     }
 
     when (val s = state) {
@@ -273,10 +236,10 @@ fun ImportPage(vm: PlayerViewModel) {
             LinearProgressIndicator(progress = { s.p.fraction.coerceIn(0f, 1f) }, Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)), color = Neko.Cyan, trackColor = Neko.Deep)
             if (s.p.total > 0) Text("${s.p.done} de ${s.p.total}", color = Neko.SteelGray, fontSize = 13.sp, modifier = Modifier.padding(top = 8.dp))
             Spacer(Modifier.height(24.dp))
-            NekoButton("Cancelar") { job?.cancel() }
+            NekoButton("Cancelar") { transfer.cancelImport() }
         }
         is ImportState.Review -> ReviewContent(s.plan, includeDups, { includeDups = it },
-            onImport = { requestImport(s.plan) }, onCancel = { PackageImporter.cancel(ctx, s.plan); state = ImportState.Idle })
+            onImport = { requestImport(s.plan) }, onCancel = { transfer.resetImport() })
         is ImportState.Done -> Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text("Importação concluída", color = Neko.Cyan, fontWeight = FontWeight.Bold, fontSize = 20.sp)
             Text("${s.s.found} músicas encontradas.", color = Neko.IceWhite)
@@ -287,13 +250,13 @@ fun ImportPage(vm: PlayerViewModel) {
                 s.s.failed.take(8).forEach { Text("• $it", color = Neko.SteelGray, fontSize = 12.sp) }
             }
             Text("As músicas já estão na sua biblioteca, na pasta Música/${PackageImporter.FOLDER}.", color = Neko.SteelGray, fontSize = 13.sp)
-            NekoButton("Concluir") { state = ImportState.Idle }
+            NekoButton("Concluir") { transfer.resetImport() }
         }
         is ImportState.Error -> Column(Modifier.fillMaxSize().padding(20.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("Não foi possível importar", color = Neko.IceWhite, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(s.msg, color = Neko.SteelGray, lineHeight = 20.sp)
             Text("Suas músicas atuais não foram alteradas.", color = Neko.SteelGray, fontSize = 13.sp)
-            NekoButton("Voltar") { state = ImportState.Idle }
+            NekoButton("Voltar") { transfer.resetImport() }
         }
     }
 }
@@ -324,13 +287,13 @@ private fun ReviewContent(plan: ImportPlan, includeDups: Boolean, setInclude: (B
                     // decodifica fora da thread de UI (na lista, decodificar na UI trava a rolagem em aparelhos mais fracos)
                     val cover by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, t.entry) {
                         value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            runCatching { plan.pkg.coverBytes(t)?.let { android.graphics.BitmapFactory.decodeByteArray(it, 0, it.size, android.graphics.BitmapFactory.Options().apply { inSampleSize = 4 })?.asImageBitmap() } }.getOrNull()
+                            runCatching { plan.pkg.coverBytes(t)?.let { b -> ImportedCovers.decodeBounded(128) { o -> android.graphics.BitmapFactory.decodeByteArray(b, 0, b.size, o) }?.asImageBitmap() } }.getOrNull()
                         }
                     }
                     Box(Modifier.size(44.dp).clip(RoundedCornerShape(6.dp)).background(Neko.Deep)) {
                         val cv = cover
                         if (cv != null) androidx.compose.foundation.Image(cv, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
-                        else androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(br.neko.music.R.drawable.neko_logo), null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+                        else androidx.compose.foundation.Image(br.neko.music.presentation.components.DefaultCover.get(LocalContext.current), null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
                     }
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {

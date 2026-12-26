@@ -19,6 +19,7 @@ import br.neko.music.R
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 
 /**
  * ÚNICO serviço de reprodução: mantém o ExoPlayer tocando com a tela bloqueada / app fechado.
@@ -29,6 +30,9 @@ import com.google.common.util.concurrent.ListenableFuture
 class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private var tracker: br.neko.music.wrapped.PlayTracker? = null
+    private var resumeStore: ResumeStore? = null
+    private var recorder: ResumeRecorder? = null
+    private var skipper: ErrorSkipper? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -69,11 +73,35 @@ class PlaybackService : MediaSessionService() {
         // Histórico de reprodução (retrospectiva): conta aqui, no serviço, para valer em segundo plano e com a tela bloqueada
         tracker = br.neko.music.wrapped.PlayTracker(player, br.neko.music.data.database.NekoDatabase.get(this).dao()).also { it.start() }
 
+        skipper = ErrorSkipper(player).also { player.addListener(it) }
+        val store = ResumeStore(this).also { resumeStore = it }
+        recorder = ResumeRecorder(player, store).also { it.start() }
+
         session = MediaSession.Builder(this, player)
             .setId("neko_main")                          // uma única sessão
             .setSessionActivity(openApp)
             .setBitmapLoader(NekoBitmapLoader(this))     // capa dentro do display Y2K
             .setCallback(object : MediaSession.Callback {
+                // Só o próprio app e controladores confiáveis (sistema, notificação, Bluetooth, tela de bloqueio) comandam o player.
+                // Controladores da plataforma chegam como "legacy" e já são filtrados pelo Android.
+                override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
+                    val allowed = controller.packageName == packageName || controller.isTrusted ||
+                        controller.controllerVersion == MediaSession.ControllerInfo.LEGACY_CONTROLLER_VERSION
+                    return if (allowed) super.onConnect(session, controller) else MediaSession.ConnectionResult.reject()
+                }
+
+                // Botão do fone/Bluetooth com o serviço encerrado: devolve a última fila e a posição
+                override fun onPlaybackResumption(
+                    mediaSession: MediaSession, controller: MediaSession.ControllerInfo,
+                ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+                    val out = SettableFuture.create<MediaSession.MediaItemsWithStartPosition>()
+                    store.loadAsync { q ->
+                        if (q == null) out.setException(UnsupportedOperationException("Nenhuma fila anterior"))
+                        else out.set(MediaSession.MediaItemsWithStartPosition(q.songs.map { it.toMediaItem() }, q.index, q.positionMs))
+                    }
+                    return out
+                }
+
                 // O controller envia apenas o uri em requestMetadata; aqui reconstruímos o item tocável
                 override fun onAddMediaItems(
                     mediaSession: MediaSession, controller: MediaSession.ControllerInfo, mediaItems: MutableList<MediaItem>,
@@ -95,6 +123,8 @@ class PlaybackService : MediaSessionService() {
     }
 
     override fun onDestroy() {
+        skipper?.release(); skipper = null
+        recorder?.release(); recorder = null; resumeStore?.release(); resumeStore = null
         tracker?.release(); tracker = null
         NekoEqualizer.release()
         session?.run { player.release(); release() }

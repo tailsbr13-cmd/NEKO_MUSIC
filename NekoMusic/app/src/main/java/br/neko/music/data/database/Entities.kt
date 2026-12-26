@@ -20,6 +20,10 @@ data class PlaylistEntity(@PrimaryKey(autoGenerate = true) val id: Long = 0, val
 )
 data class PlaylistSongEntity(val playlistId: Long, val songKey: String, val addedAt: Long)
 
+/** Identidade das faixas citadas em favoritos, playlists e histórico (ver SongLinks). */
+@Entity(tableName = "song_identity")
+data class SongIdentityEntity(@PrimaryKey val songKey: String, val path: String, val title: String, val artist: String, val durationMs: Long)
+
 /** Resultado da consulta de playlists com contagem. */
 data class PlaylistSummary(val id: Long, val name: String, val total: Int)
 

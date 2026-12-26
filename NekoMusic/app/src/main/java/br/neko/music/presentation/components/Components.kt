@@ -28,7 +28,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,6 +43,12 @@ import br.neko.music.visualizer.AudioVisualizerEngine
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+/** Arte padrão, a mesma para todas as linhas: fica decodificada uma única vez em vez de uma por item da lista. */
+internal object DefaultCover {
+    private var image: androidx.compose.ui.graphics.ImageBitmap? = null
+    fun get(ctx: android.content.Context) = image ?: androidx.compose.ui.graphics.ImageBitmap.imageResource(ctx.resources, R.drawable.neko_logo).also { image = it }
+}
+
 /** Capa da faixa; sem capa, usa a arte padrão do NEKO MUSIC. */
 @Composable
 fun CoverArt(song: Song?, modifier: Modifier = Modifier, px: Int = 256) {
@@ -54,7 +60,7 @@ fun CoverArt(song: Song?, modifier: Modifier = Modifier, px: Int = 256) {
     Box(modifier.clip(shape).background(Neko.Deep).border(1.dp, Neko.Cyan.copy(alpha = 0.45f), shape)) {
         val b = bmp
         if (b != null) Image(b, null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-        else Image(painterResource(R.drawable.neko_logo), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        else Image(DefaultCover.get(ctx), null, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
     }
 }
 

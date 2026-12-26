@@ -101,10 +101,11 @@ object WrappedShare {
     }
 
     /** Salva em cache e abre o seletor de compartilhamento (imagem PNG). */
-    fun share(ctx: Context, bmp: Bitmap, year: Int) {
-        val dir = File(ctx.cacheDir, "share").apply { mkdirs() }
-        val f = File(dir, "neko_retrospectiva_$year.png")
-        f.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+    suspend fun share(ctx: Context, bmp: Bitmap, year: Int) {
+        val f = withContext(Dispatchers.IO) {   // comprimir o PNG leva tempo: fora da thread da interface
+            val dir = File(ctx.cacheDir, "share").apply { mkdirs() }
+            File(dir, "neko_retrospectiva_$year.png").also { out -> out.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) } }
+        }
         val uri = FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", f)
         val i = Intent(Intent.ACTION_SEND).apply {
             type = "image/png"; putExtra(Intent.EXTRA_STREAM, uri)

@@ -28,6 +28,9 @@ object NekoEqualizer {
 
     private var prefs: SharedPreferences? = null
     private var eq: Equalizer? = null
+    private var applied = ShortArray(0)          // último nível enviado a cada banda física
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private val saveTask = Runnable { save() }
 
     /** Carrega as configurações salvas (idempotente). */
     fun init(ctx: Context) {
@@ -50,6 +53,7 @@ object NekoEqualizer {
         release()
         try {
             eq = Equalizer(0, sessionId)
+            applied = ShortArray(0)
             _state.update { it.copy(available = true) }
             apply()
         } catch (e: Exception) {
@@ -81,10 +85,10 @@ object NekoEqualizer {
             val nb = s.bands.toMutableList().also { it[index] = db.coerceIn(EqModel.MIN_DB, EqModel.MAX_DB) }
             s.copy(preset = EqPreset.CUSTOM, bands = nb, custom = nb)
         }
-        commit()
+        commitDragging()
     }
 
-    fun setPreamp(db: Float) { _state.update { it.copy(preamp = db.coerceIn(EqModel.MIN_DB, EqModel.MAX_DB)) }; commit() }
+    fun setPreamp(db: Float) { _state.update { it.copy(preamp = db.coerceIn(EqModel.MIN_DB, EqModel.MAX_DB)) }; commitDragging() }
 
     /** Restaura tudo ao padrão (mantém ligado/desligado). */
     fun reset() {
@@ -93,7 +97,10 @@ object NekoEqualizer {
     }
 
     // ----------------------------------------------------------------- interno
-    private fun commit() { apply(); save() }
+    private fun commit() { main.removeCallbacks(saveTask); apply(); save() }
+
+    /** Durante o arraste o som muda na hora, mas a gravação em disco espera o dedo parar. */
+    private fun commitDragging() { apply(); main.removeCallbacks(saveTask); main.postDelayed(saveTask, 300) }
 
     /** Aplica na hora (efeito em tempo real). Desligado: efeito desativado, mas os ajustes são mantidos. */
     private fun apply() {
@@ -103,10 +110,12 @@ object NekoEqualizer {
             e.enabled = s.enabled
             val range = e.bandLevelRange
             val min = range[0].toInt(); val max = range[1].toInt()
-            for (b in 0 until e.numberOfBands.toInt()) {
+            val count = e.numberOfBands.toInt()
+            if (applied.size != count) applied = ShortArray(count) { Short.MIN_VALUE }
+            for (b in 0 until count) {
                 val hz = e.getCenterFreq(b.toShort()) / 1000f   // milliHz -> Hz
-                val mb = EqModel.deviceLevelMb(s.bands, s.preamp, hz, min, max)
-                e.setBandLevel(b.toShort(), mb.toShort())
+                val mb = EqModel.deviceLevelMb(s.bands, s.preamp, hz, min, max).toShort()
+                if (applied[b] != mb) { e.setBandLevel(b.toShort(), mb); applied[b] = mb }
             }
         } catch (ex: Exception) {
             _state.update { it.copy(available = false) }

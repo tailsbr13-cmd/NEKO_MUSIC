@@ -8,7 +8,7 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class NekoPackageTest {
-    private fun tmp(): File = File.createTempFile("nm", ".nekomusic").also { it.deleteOnExit() }
+    private fun tmp(): File = File.createTempFile("nekopkg", ".nekomusic").also { it.deleteOnExit() }
     private fun audio(seed: Int, n: Int = 5000) = ByteArray(n) { ((it * 31 + seed) % 251).toByte() }
     private fun track(name: String, data: ByteArray, cover: String? = null) =
         WriteTrack(name, name.substringBeforeLast('.'), "Artista", "Álbum", 1234, cover) { ByteArrayInputStream(data) }
@@ -25,6 +25,8 @@ class NekoPackageTest {
         assertTrue(NekoPackage.validEntryName("covers/c001.jpg"))
         assertFalse(NekoPackage.validEntryName("../audio/a.mp3"))
         assertFalse(NekoPackage.validEntryName("audio/../x.mp3"))
+        assertFalse(NekoPackage.validEntryName("audio/.."))
+        assertTrue(NekoPackage.validEntryName("audio/001_a...mp3"))
         assertFalse(NekoPackage.validEntryName("/audio/a.mp3"))
         assertFalse(NekoPackage.validEntryName("audio/sub/a.mp3"))
         assertFalse(NekoPackage.validEntryName("evil.sh"))
@@ -59,16 +61,81 @@ class NekoPackageTest {
 
     @Test fun writerFailure_deletesPartialFile() {
         val f = tmp()
-        try {
-            PackageWriter.write(f, "x", listOf(track("a.mp3", audio(1)), WriteTrack("b.mp3", "b", "", "", 0, null) { throw java.io.IOException("boom") }), { null })
-            fail()
-        } catch (e: java.io.IOException) { }
+        try { PackageWriter.write(f, "x", listOf(track("a.mp3", audio(1), "k")), { throw java.io.IOException("disco cheio") }); fail() } catch (e: java.io.IOException) { }
         assertFalse(f.exists())
+    }
+
+    @Test fun unreadableOrEmptyTracks_areSkippedAndListed() {
+        val f = tmp()
+        val halfway = object : java.io.InputStream() {   // falha no meio da leitura
+            var n = 0
+            override fun read(): Int { if (n++ > 300_000) throw java.io.IOException("cartão removido"); return n and 0x7F }
+        }
+        val r = PackageWriter.write(f, "x", listOf(
+            track("boa.mp3", audio(1)), WriteTrack("sumiu.mp3", "Sumiu", "", "", 0, null) { throw java.io.FileNotFoundException() },
+            track("vazia.mp3", ByteArray(0)), WriteTrack("meio.mp3", "Meio", "", "", 0, null) { halfway }, track("outra.mp3", audio(2)),
+        ), { null })
+        assertEquals(listOf("Sumiu", "vazia", "Meio"), r.skipped); assertEquals(2, r.written)
+        PackageReader.open(f).use { p -> assertEquals(listOf("boa.mp3", "outra.mp3"), p.manifest.tracks.map { it.fileName }) }
+    }
+
+    @Test fun onlyUnreadableTracks_isAClearError() {
+        val f = tmp()
+        try { PackageWriter.write(f, "x", listOf(track("vazia.mp3", ByteArray(0))), { null }); fail() } catch (e: PackageException) { }
+        assertFalse(f.exists())
+    }
+
+    /** Reticências no título inutilizavam o pacote inteiro até a 0.14.1. */
+    @Test fun dotsInFileNames_surviveTheRoundTrip() {
+        val names = listOf("Artista - Espera...mp3", "Wait.. What.mp3", "...mp3", "a.b.c.flac", "日本語…mp3".replace("…", "..") )
+        val f = tmp()
+        PackageWriter.write(f, "x", names.mapIndexed { i, n -> track(n, audio(i)) }, { null })
+        PackageReader.open(f).use { p ->
+            assertEquals("Artista - Espera...mp3".replace("...mp3", ".mp3"), p.manifest.tracks[0].fileName)
+            assertEquals("musica.mp3", p.manifest.tracks[2].fileName)
+            p.manifest.tracks.forEachIndexed { i, t -> val o = java.io.ByteArrayOutputStream(); p.extract(t, o); assertArrayEquals(audio(i), o.toByteArray()) }
+        }
+    }
+
+    /** Pacotes que a 0.14.x criou com ".." no nome interno agora podem ser importados. */
+    @Test fun oldPackageWithDotsInEntry_isRecovered() {
+        val data = audio(4, 900); val f = tmp(); val e = "audio/001_Espera...mp3"
+        val m = PkgManifest("x", 0, listOf(PkgTrack(e, "Espera...mp3", "Espera...", "", "", 0, 900, NekoPackage.sha256Hex(ByteArrayInputStream(data)), "audio/mpeg", null)))
+        ZipOutputStream(f.outputStream()).use { z ->
+            z.putNextEntry(ZipEntry(e)); z.write(data); z.closeEntry()
+            z.putNextEntry(ZipEntry("manifest.json")); z.write(NekoPackage.encode(m).toByteArray()); z.closeEntry()
+        }
+        PackageReader.open(f).use { p -> val o = java.io.ByteArrayOutputStream(); p.extract(p.manifest.tracks[0], o); assertArrayEquals(data, o.toByteArray()) }
+    }
+
+    @Test fun packageDoesNotDependOnDeviceLanguage() {
+        val before = java.util.Locale.getDefault()
+        try {
+            for (tag in listOf("ar-EG", "fa-IR", "pt-BR")) {
+                java.util.Locale.setDefault(java.util.Locale.forLanguageTag(tag)); val f = tmp()
+                PackageWriter.write(f, "x", listOf(track("a.mp3", audio(1), "k")), { byteArrayOf(1, 2, 3) })
+                PackageReader.open(f).close()
+            }
+        } finally { java.util.Locale.setDefault(before) }
+    }
+
+    @Test fun tooManyTracks_isRefusedBeforeWriting() {
+        val f = tmp()
+        try { PackageWriter.write(f, "x", List(NekoPackage.MAX_TRACKS + 1) { track("a.mp3", audio(1, 5)) }, { null }); fail() } catch (e: PackageException) { }
+    }
+
+    @Test fun cancelDuringExtract_stopsInTheMiddle() {
+        val f = tmp(); PackageWriter.write(f, "x", listOf(track("a.mp3", audio(1, 2_000_000))), { null })
+        PackageReader.open(f).use { p ->
+            val o = java.io.ByteArrayOutputStream()
+            try { p.extract(p.manifest.tracks[0], o, isCancelled = { o.size() > 300_000 }); fail() } catch (e: java.util.concurrent.CancellationException) { }
+            assertTrue(o.size() < 1_000_000)
+        }
     }
 
     @Test fun cancel_deletesPartialFile() {
         val f = tmp()
-        try { PackageWriter.write(f, "x", listOf(track("a.mp3", audio(1))), { null }, isCancelled = { true }); fail() } catch (e: PackageException) { }
+        try { PackageWriter.write(f, "x", listOf(track("a.mp3", audio(1))), { null }, isCancelled = { true }); fail() } catch (e: java.util.concurrent.CancellationException) { }
         assertFalse(f.exists())
     }
 
@@ -149,7 +216,7 @@ class NekoPackageTest {
         val rnd = ByteArray(400_000).also { java.util.Random(7).nextBytes(it) }  // como MP3/AAC: sem ganho
         val f = tmp()
         val original = PackageWriter.write(f, "x", listOf(track("a.wav", wav), track("b.mp3", rnd)), { null })
-        assertEquals(800_000L, original)
+        assertEquals(800_000L, original.originalBytes)
         PackageReader.open(f).use { p ->
             assertEquals(NekoPackage.METHOD_DEFLATE, p.manifest.tracks[0].method)
             assertEquals(NekoPackage.METHOD_STORED, p.manifest.tracks[1].method)

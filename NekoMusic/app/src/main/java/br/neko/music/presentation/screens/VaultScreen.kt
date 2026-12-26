@@ -48,8 +48,10 @@ import androidx.compose.ui.unit.sp
 import br.neko.music.R
 import br.neko.music.vault.VaultStore
 import br.neko.music.vault.VerifyResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -81,6 +83,7 @@ fun VaultScreen(onBack: () -> Unit) {
     var msg by remember { mutableStateOf("") }
     var unverifiable by remember { mutableStateOf(false) }
     var lockLeft by remember { mutableLongStateOf(0L) }
+    var checking by remember { mutableStateOf(false) }   // a senha é calculada em segundo plano; ignora toques repetidos no OK
 
     BackHandler { onBack() }
 
@@ -109,14 +112,19 @@ fun VaultScreen(onBack: () -> Unit) {
         if (phase == VaultPhase.CREATE && focus == 1) pin2 = pin2.dropLast(1) else pin1 = pin1.dropLast(1)
     }
     fun ok() {
+        if (checking) return
         if (phase == VaultPhase.CREATE) {
             if (focus == 0) {
                 if (pin1.length < VaultStore.MIN_LEN) { msg = "Use de ${VaultStore.MIN_LEN} a ${VaultStore.MAX_LEN} números."; scope.launch { doShake() } } else { focus = 1; msg = "" }
             } else if (pin2 != pin1) {
                 msg = "As senhas não coincidem. Digite a confirmação de novo."; pin2 = ""; scope.launch { doShake() }
             } else {
+                val pin = pin1
+                checking = true
                 scope.launch {
-                    runCatching { VaultStore.setPin(ctx, pin1) }.onFailure { msg = "Não foi possível salvar a senha neste aparelho."; return@launch }
+                    val saved = runCatching { withContext(Dispatchers.Default) { VaultStore.setPin(ctx, pin) } }
+                    checking = false
+                    saved.onFailure { msg = "Não foi possível salvar a senha neste aparelho."; return@launch }
                     msg = "Cofre configurado! Sua senha foi salva com segurança."
                     pin1 = ""; pin2 = ""
                     unlockAnimation(); delay(900); phase = VaultPhase.INSIDE
@@ -125,10 +133,16 @@ fun VaultScreen(onBack: () -> Unit) {
         } else if (phase == VaultPhase.LOCKED) {
             if (lockLeft > 0) return
             if (pin1.length < VaultStore.MIN_LEN) { msg = "Digite sua senha."; return }
-            when (VaultStore.verify(ctx, pin1)) {
-                VerifyResult.OK -> scope.launch { pin1 = ""; msg = "Cofre aberto."; unlockAnimation(); delay(600); phase = VaultPhase.INSIDE }
-                VerifyResult.WRONG -> { pin1 = ""; lockLeft = VaultStore.lockRemainingMs(ctx); msg = "Senha incorreta. Tente novamente."; scope.launch { doShake() } }
-                VerifyResult.UNVERIFIABLE -> { pin1 = ""; unverifiable = true }
+            val pin = pin1
+            checking = true
+            scope.launch {
+                val result = withContext(Dispatchers.Default) { VaultStore.verify(ctx, pin) }
+                checking = false
+                when (result) {
+                    VerifyResult.OK -> { pin1 = ""; msg = "Cofre aberto."; unlockAnimation(); delay(600); phase = VaultPhase.INSIDE }
+                    VerifyResult.WRONG -> { pin1 = ""; lockLeft = VaultStore.lockRemainingMs(ctx); msg = "Senha incorreta. Tente novamente."; doShake() }
+                    VerifyResult.UNVERIFIABLE -> { pin1 = ""; unverifiable = true }
+                }
             }
         }
     }

@@ -29,6 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import br.neko.music.media.Permissions
@@ -59,9 +60,10 @@ fun PlayerScreen(vm: PlayerViewModel, onClose: () -> Unit, onOpenEqualizer: () -
     val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { micGranted = it }
 
     // O visualizador só existe enquanto a tela do player está aberta (economiza bateria)
-    DisposableEffect(sessionId, micGranted) {
-        sessionId?.let { vm.visualizer.start(ctx, it) }
-        onDispose { vm.visualizer.stop() }
+    LifecycleStartEffect(sessionId, micGranted) {
+        val id = sessionId
+        if (id != null) vm.visualizer.start(ctx, id)
+        onStopOrDispose { if (id != null) vm.visualizer.stop() }
     }
 
     val favKeys by vm.favoriteKeys.collectAsStateWithLifecycle()

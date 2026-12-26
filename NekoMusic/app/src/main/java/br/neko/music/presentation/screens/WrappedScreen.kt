@@ -398,7 +398,9 @@ private fun fmtInt(n: Long) = "%,d".format(n).replace(',', '.')
                     bgTop = Neko.Deep.toArgb(), bgMid = lerp(Neko.Deep, Neko.Navy, 0.5f).toArgb(), bgBottom = Neko.Navy.toArgb(),
                     accent = Neko.Cyan.toArgb(), text = Color.White.toArgb(), muted = Color.White.copy(alpha = 0.7f).toArgb(), panel = Color.Black.copy(alpha = 0.35f).toArgb(),
                 )
-                runCatching { WrappedShare.share(ctx, WrappedShare.render(ctx, s, colors), s.year) }
+                try { WrappedShare.share(ctx, WrappedShare.render(ctx, s, colors), s.year) }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) { android.widget.Toast.makeText(ctx, "Não foi possível compartilhar a imagem.", android.widget.Toast.LENGTH_LONG).show() }
                 busy = false
             }
         }.wrapContentHeight(Alignment.CenterVertically))

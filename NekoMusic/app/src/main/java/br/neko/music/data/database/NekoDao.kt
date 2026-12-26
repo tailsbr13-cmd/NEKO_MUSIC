@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -52,4 +53,34 @@ interface NekoDao {
     fun totalPlayCount(): Flow<Int>
     @Query("DELETE FROM play_history")
     suspend fun clearHistory()
+
+    // ----- Identidade das faixas (mantém as referências corretas quando o MediaStore muda os números) -----
+    @Query("SELECT songKey FROM favorites UNION SELECT songKey FROM playlist_songs UNION SELECT songKey FROM play_history")
+    suspend fun usedKeys(): List<String>
+    @Query("SELECT * FROM song_identity")
+    suspend fun identities(): List<SongIdentityEntity>
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun saveIdentities(l: List<SongIdentityEntity>)
+    @Query("DELETE FROM song_identity WHERE songKey = :key")
+    suspend fun deleteIdentity(key: String)
+    @Query("UPDATE OR REPLACE favorites SET songKey = :to WHERE songKey = :from")
+    suspend fun moveFavorite(from: String, to: String)
+    @Query("UPDATE OR REPLACE playlist_songs SET songKey = :to WHERE songKey = :from")
+    suspend fun movePlaylistSong(from: String, to: String)
+    @Query("UPDATE play_history SET songKey = :to WHERE songKey = :from")
+    suspend fun moveHistory(from: String, to: String)
+    @Query("UPDATE play_history SET uri = :uri, path = :path, albumId = :albumId WHERE songKey = :key")
+    suspend fun refreshHistory(key: String, uri: String, path: String, albumId: Long)
+
+    /**
+     * Troca as chaves em duas etapas (antiga -> provisória -> nova), porque duas músicas podem ter trocado de número entre si.
+     * Tudo numa transação: ou muda tudo, ou nada.
+     */
+    @Transaction
+    suspend fun relink(renames: Map<String, String>, identities: List<SongIdentityEntity>) {
+        suspend fun move(from: String, to: String) { moveFavorite(from, to); movePlaylistSong(from, to); moveHistory(from, to) }
+        renames.keys.forEach { move(it, "tmp:$it"); deleteIdentity(it) }
+        renames.forEach { (from, to) -> move("tmp:$from", to) }
+        saveIdentities(identities)
+    }
 }

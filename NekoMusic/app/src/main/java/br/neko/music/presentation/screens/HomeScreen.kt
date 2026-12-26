@@ -58,15 +58,14 @@ fun HomeScreen(vm: PlayerViewModel, onOpenPlayer: () -> Unit, onOpenSettings: ()
     val scanning by vm.scanning.collectAsStateWithLifecycle()
     val scanned by vm.scanned.collectAsStateWithLifecycle()
     val current by vm.current.collectAsStateWithLifecycle()
-    val playing by vm.playing.collectAsStateWithLifecycle()
     val mascotPlaying by vm.playbackActive.collectAsStateWithLifecycle()
-    val position by vm.position.collectAsStateWithLifecycle()
-    val duration by vm.duration.collectAsStateWithLifecycle()
     val error by vm.error.collectAsStateWithLifecycle()
 
     var granted by remember { mutableStateOf(Permissions.hasLibrary(ctx)) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        granted = Permissions.hasLibrary(ctx); if (granted) vm.refresh()
+        granted = Permissions.hasLibrary(ctx)
+        // Negada em definitivo: o Android não mostra mais o pedido, então leva às configurações do app (como na página Permissões)
+        if (granted) vm.refresh() else if (ctx.libraryBlocked()) ctx.openAppSettings()
     }
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { granted = Permissions.hasLibrary(ctx); if (granted) vm.refresh() }
 
@@ -78,6 +77,13 @@ fun HomeScreen(vm: PlayerViewModel, onOpenPlayer: () -> Unit, onOpenSettings: ()
     var drill by remember { mutableStateOf<Group?>(null) }
     var actionSong by remember { mutableStateOf<Song?>(null) }
     BackHandler(enabled = drill != null) { drill = null }
+    // Música excluída com o grupo aberto some da lista; grupo que ficou vazio é fechado
+    LaunchedEffect(songs) {
+        val d = drill ?: return@LaunchedEffect
+        val keys = songs.mapTo(HashSet()) { it.key }
+        val left = d.songs.filter { it.key in keys }
+        if (left.size != d.songs.size && scanned) drill = if (left.isEmpty()) null else d.copy(songs = left)
+    }
 
     val visible = remember(songs, query, sort) {
         val q = query.trim()
@@ -162,7 +168,7 @@ fun HomeScreen(vm: PlayerViewModel, onOpenPlayer: () -> Unit, onOpenSettings: ()
                 .horizontalSwipe(
                     onDrag = { swipeDx = it * 0.35f },
                     onSwipe = { dir ->
-                        val order = LibTab.entries.filter { it != LibTab.FOLDERS || true }
+                        val order = LibTab.entries
                         val next = order.getOrNull(order.indexOf(tab) - dir)
                         if (next != null) { tab = next; drill = null }
                     },
@@ -204,11 +210,20 @@ fun HomeScreen(vm: PlayerViewModel, onOpenPlayer: () -> Unit, onOpenSettings: ()
         // ---------- Mini player ----------
         val c = current
         if (c != null) {
-            MiniPlayer(c, playing, if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f,
-                onToggle = vm::togglePlay, onNext = vm::next, onClick = onOpenPlayer)
+            HomeMiniPlayer(vm, c, onOpenPlayer)
         }
         Spacer(Modifier.navigationBarsPadding())
     }
+}
+
+/** Lê a posição aqui dentro: só o mini player é redesenhado com o avanço da música, e não a tela inteira. */
+@Composable
+private fun HomeMiniPlayer(vm: PlayerViewModel, song: Song, onClick: () -> Unit) {
+    val playing by vm.playing.collectAsStateWithLifecycle()
+    val position by vm.position.collectAsStateWithLifecycle()
+    val duration by vm.duration.collectAsStateWithLifecycle()
+    MiniPlayer(song, playing, if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f,
+        onToggle = vm::togglePlay, onNext = vm::next, onClick = onClick)
 }
 
 @Composable

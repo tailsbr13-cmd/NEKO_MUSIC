@@ -3,18 +3,19 @@ package br.neko.music.player
 import android.app.Application
 import android.content.ComponentName
 import android.database.ContentObserver
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MediaItem
-import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import br.neko.music.library.LibraryLinker
+import br.neko.music.media.CoverLoader
+import br.neko.music.media.ImportedCovers
 import br.neko.music.media.MediaScanner
 import br.neko.music.media.Permissions
 import br.neko.music.data.database.*
@@ -34,12 +35,16 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import br.neko.music.visualizer.AudioVisualizerEngine
-import com.google.common.util.concurrent.MoreExecutors
+import androidx.core.content.ContextCompat
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
 /** Estado único do app: biblioteca + espelho do estado REAL do player (via MediaController). Sobrevive a mudanças de tela. */
@@ -83,15 +88,21 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun playlistKeys(id: Long): Flow<List<String>> = dao.playlistKeys(id)
 
     private var byKey: Map<String, Song> = emptyMap()
+    private val linker = LibraryLinker(dao)
     private var controller: MediaController? = null
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private var connectTries = 0
+    /** Ação pedida antes de a conexão com o serviço ficar pronta: executada assim que conectar. */
+    private var pendingAction: ((MediaController) -> Unit)? = null
     private var scanJob: Job? = null
+    private var rescan = false
     private var observerJob: Job? = null
 
     // Detecta músicas novas no aparelho e atualiza a biblioteca (com debounce)
     private val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
             observerJob?.cancel()
-            observerJob = viewModelScope.launch { delay(1500); refresh() }
+            observerJob = viewModelScope.launch { delay(1500); refresh(changed = true) }
         }
     }
 
@@ -104,9 +115,8 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         override fun onTimelineChanged(timeline: Timeline, reason: Int) { syncQueue() }
         override fun onRepeatModeChanged(mode: Int) { _repeat.value = mode }
         override fun onPlayerError(e: PlaybackException) {
-            // Arquivo inválido/incompatível: avisa e pula para a próxima faixa
+            // Arquivo inválido/incompatível: aqui só avisa; quem pula para a próxima é o serviço (ErrorSkipper)
             _error.value = "Não foi possível reproduzir \"${_current.value?.title ?: "este arquivo"}\"."
-            controller?.let { if (it.hasNextMediaItem()) { it.seekToNextMediaItem(); it.prepare(); it.play() } }
         }
     }
 
@@ -115,7 +125,10 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
         connect()
         app.contentResolver.registerContentObserver(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, true, observer)
         viewModelScope.launch {
-            while (true) { controller?.let { if (it.isPlaying) _position.value = it.currentPosition }; delay(if (_playing.value) 250 else 1000) }
+            // Só lê a posição enquanto alguma tela a mostra; em segundo plano o relógio para
+            _position.subscriptionCount.map { it > 0 }.distinctUntilChanged().collectLatest { visible ->
+                while (visible) { controller?.let { if (it.isPlaying) _position.value = it.currentPosition }; delay(if (_playing.value) 250 else 1000) }
+            }
         }
         refresh()
     }
@@ -123,30 +136,54 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     private fun connect() {
         val app = getApplication<Application>()
         val token = SessionToken(app, ComponentName(app, PlaybackService::class.java))
-        val future = MediaController.Builder(app, token).buildAsync()
+        val future = MediaController.Builder(app, token).setListener(object : MediaController.Listener {
+            override fun onDisconnected(c: MediaController) { if (controller === c) { controller = null; reconnect() } }
+        }).buildAsync()
+        controllerFuture = future
         future.addListener({
-            val c = runCatching { future.get() }.getOrNull() ?: return@addListener
-            controller = c
+            if (future.isCancelled) return@addListener
+            val c = runCatching { future.get() }.getOrNull() ?: run { reconnect(); return@addListener }
+            controller = c; connectTries = 0
             c.addListener(listener)
             _shuffle.value = c.shuffleModeEnabled; _repeat.value = c.repeatMode; _playing.value = c.isPlaying
             _sessionId.value = c.sessionExtras.getInt(PlaybackService.KEY_AUDIO_SESSION, -1).takeIf { it > 0 }
             syncCurrent(); syncQueue(); updateActive()
-        }, MoreExecutors.directExecutor())
+            pendingAction?.invoke(c); pendingAction = null
+        }, ContextCompat.getMainExecutor(app))
     }
 
-    fun refresh() {
+    /** O serviço não respondeu ou foi encerrado: tenta de novo algumas vezes, com espera crescente. */
+    private fun reconnect() {
+        if (connectTries >= 5) { if (pendingAction != null) { pendingAction = null; _error.value = "Não foi possível iniciar o player. Feche e abra o app." }; return }
+        viewModelScope.launch { delay(500L shl connectTries++); connect() }
+    }
+
+    private fun withController(action: (MediaController) -> Unit) {
+        val c = controller
+        if (c != null) { action(c); return }
+        pendingAction = action
+        if (connectTries >= 5) { connectTries = 0; reconnect() }
+    }
+
+    /** @param changed true = algo mudou nos arquivos; se já houver uma varredura em curso, outra é feita em seguida. */
+    fun refresh(changed: Boolean = false) {
         if (!Permissions.hasLibrary(getApplication())) return
-        if (scanJob?.isActive == true) return
+        if (scanJob?.isActive == true) { if (changed) rescan = true; return }
+        rescan = false
         scanJob = viewModelScope.launch {
             _scanning.value = true
             try {
                 val result = scanner.scan(includeMp4 = _showMp4.value)
+                try { withContext(Dispatchers.IO) { linker.sync(result) } }
+                catch (e: CancellationException) { throw e } catch (e: Exception) { /* sem religar desta vez: a biblioteca aparece normalmente */ }
+                if (result != rawSongs.value) CoverLoader.forgetMissing()
                 rawSongs.value = result; byKey = result.associateBy { it.key }
                 _scanned.value = true
                 syncCurrent(); syncQueue()
             } finally {
-                _scanning.value = false // também ao cancelar uma varredura em andamento
+                if (scanJob === coroutineContext[Job]) _scanning.value = false // também ao cancelar; se outra já começou, quem encerra é ela
             }
+            if (rescan) { scanJob = null; refresh() }
         }
     }
 
@@ -163,10 +200,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Define a fila com a lista exibida na tela e começa a tocar a faixa escolhida. */
     fun play(list: List<Song>, index: Int) {
-        val c = controller ?: return
         _error.value = null
-        c.setMediaItems(list.map { it.toMediaItem() }, index, 0L)
-        c.prepare(); c.play()
+        withController { c ->
+            c.setMediaItems(list.map { it.toMediaItem() }, index, 0L)
+            c.prepare(); c.play()
+        }
     }
 
     fun togglePlay() {
@@ -205,10 +243,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun toast(msg: String) = Toast.makeText(getApplication<Application>().applicationContext, msg, Toast.LENGTH_LONG).show()
 
-    private fun exists(song: Song): Boolean = try {
+    /** null = não deu para verificar (erro na consulta); nesse caso nada é removido da biblioteca. */
+    private fun exists(song: Song): Boolean? = try {
         getApplication<Application>().contentResolver.query(song.uri, arrayOf(android.provider.MediaStore.MediaColumns._ID), null, null, null)
-            ?.use { it.count > 0 } ?: false
-    } catch (e: Exception) { false }
+            ?.use { it.count > 0 }
+    } catch (e: Exception) { null }
 
     /** Chamado só depois da confirmação explícita do usuário. Exclui APENAS o arquivo desta faixa (uri exata). */
     fun requestDelete(song: Song) {
@@ -250,11 +289,12 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Só remove da biblioteca se o arquivo realmente sumiu do armazenamento. */
     private suspend fun finishDelete(song: Song) {
-        val gone = withContext(Dispatchers.IO) { !exists(song) }
+        val gone = withContext(Dispatchers.IO) { exists(song) == false }
         if (!gone) { toast("Não foi possível excluir \"${song.title}\". O arquivo continua no aparelho."); return }
         rawSongs.value = rawSongs.value.filterNot { it.key == song.key }
         byKey = byKey - song.key
         dao.removeFavorite(song.key); dao.removeFromAllPlaylists(song.key)
+        withContext(Dispatchers.IO) { ImportedCovers.delete(getApplication(), song) }
         controller?.let { c -> for (i in c.mediaItemCount - 1 downTo 0) if (c.getMediaItemAt(i).mediaId == song.key) c.removeMediaItem(i) }
         syncCurrent(); syncQueue()
         toast("Música excluída.")
@@ -295,38 +335,11 @@ class PlayerViewModel(app: Application) : AndroidViewModel(app) {
     fun addToPlaylist(id: Long, song: Song) = viewModelScope.launch { dao.addToPlaylist(PlaylistSongEntity(id, song.key, System.currentTimeMillis())) }
     fun removeFromPlaylist(id: Long, song: Song) = viewModelScope.launch { dao.removeFromPlaylist(id, song.key) }
 
-    private fun Song.toMediaItem(): MediaItem = MediaItem.Builder()
-        .setMediaId(key)
-        .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(uri).build())
-        .setUri(uri)
-        .setMediaMetadata(
-            MediaMetadata.Builder().setTitle(title).setArtist(artist).setAlbumTitle(album)
-                .setArtworkUri(ArtUri.build(this))   // o NekoBitmapLoader resolve a capa (e o display Y2K) a partir daqui
-                .setExtras(toExtras())
-                .build()
-        ).build()
-
-    private fun Song.toExtras() = android.os.Bundle().apply {
-        putLong("neko_id", id); putString("neko_uri", uri.toString()); putLong("neko_album_id", albumId)
-        putLong("neko_duration", durationMs); putString("neko_path", path); putLong("neko_date", dateAdded)
-        putBoolean("neko_video", fromVideo)
-    }
-
-    private fun songFromItem(item: MediaItem): Song? {
-        val md = item.mediaMetadata
-        val ex = md.extras ?: return null
-        val u = ex.getString("neko_uri") ?: return null
-        return Song(
-            id = ex.getLong("neko_id"), uri = Uri.parse(u), title = md.title?.toString() ?: "", artist = md.artist?.toString() ?: "",
-            album = md.albumTitle?.toString() ?: "", albumId = ex.getLong("neko_album_id"), durationMs = ex.getLong("neko_duration"),
-            path = ex.getString("neko_path") ?: "", dateAdded = ex.getLong("neko_date"), fromVideo = ex.getBoolean("neko_video"),
-        )
-    }
-
     override fun onCleared() {
         getApplication<Application>().contentResolver.unregisterContentObserver(observer)
         visualizer.release()
-        controller?.release()
+        controller = null
+        controllerFuture?.let { MediaController.releaseFuture(it) }
         super.onCleared()
     }
 }

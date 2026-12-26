@@ -1,6 +1,9 @@
 package br.neko.music.vault
 
 import android.content.Context
+import android.content.SharedPreferences
+import android.os.SystemClock
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -28,8 +31,6 @@ object VaultStore {
     private const val ALIAS = "neko_vault_hmac"
     const val MIN_LEN = 4
     const val MAX_LEN = 6
-    private const val MAX_FAILS = 5
-    private const val LOCK_MS = 30_000L
 
     private fun p(ctx: Context) = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private fun b64(b: ByteArray) = Base64.encodeToString(b, Base64.NO_WRAP)
@@ -61,7 +62,7 @@ object VaultStore {
             "ks" to hmacKs(ksKey(create = true)!!, salt, pin)
         } catch (e: Exception) { "pbkdf2" to pbkdf2(salt, pin) }
         p(ctx).edit().putString("salt", b64(salt)).putString("tag", b64(tag)).putString("method", method)
-            .putInt("fails", 0).putLong("lockedUntil", 0L).apply()
+            .also { put(it, LockState()) }.apply()
     }
 
     fun verify(ctx: Context, pin: String): VerifyResult {
@@ -71,19 +72,32 @@ object VaultStore {
         val calc = try {
             if (sp.getString("method", "pbkdf2") == "ks") hmacKs(ksKey(create = false) ?: return VerifyResult.UNVERIFIABLE, salt, pin) else pbkdf2(salt, pin)
         } catch (e: Exception) { return VerifyResult.UNVERIFIABLE }
-        return if (MessageDigest.isEqual(calc, tag)) { sp.edit().putInt("fails", 0).putLong("lockedUntil", 0L).apply(); VerifyResult.OK }
+        return if (MessageDigest.isEqual(calc, tag)) { sp.edit().also { put(it, LockState()) }.apply(); VerifyResult.OK }
         else { registerFail(ctx); VerifyResult.WRONG }
     }
 
-    private fun registerFail(ctx: Context) {
+    private fun now() = SystemClock.elapsedRealtime()
+    private fun boot(ctx: Context) = Settings.Global.getInt(ctx.contentResolver, Settings.Global.BOOT_COUNT, 0)
+
+    private fun put(e: SharedPreferences.Editor, s: LockState) {
+        e.putInt("fails", s.fails).putInt("rounds", s.rounds).putLong("untilElapsed", s.untilElapsed).putInt("boot", s.boot).remove("lockedUntil")
+    }
+
+    private fun lockState(ctx: Context): LockState {
         val sp = p(ctx)
-        val n = sp.getInt("fails", 0) + 1
-        sp.edit().putInt("fails", if (n >= MAX_FAILS) 0 else n)
-            .putLong("lockedUntil", if (n >= MAX_FAILS) System.currentTimeMillis() + LOCK_MS else 0L).apply()
+        val saved = LockState(sp.getInt("fails", 0), sp.getInt("rounds", 0), sp.getLong("untilElapsed", 0L), sp.getInt("boot", 0))
+        val cur = LockPolicy.current(saved, now(), boot(ctx))
+        if (cur != saved) sp.edit().also { put(it, cur) }.apply()
+        return cur
+    }
+
+    private fun registerFail(ctx: Context) {
+        val next = LockPolicy.onFail(lockState(ctx), now(), boot(ctx))
+        p(ctx).edit().also { put(it, next) }.apply()
     }
 
     /** Milissegundos restantes de bloqueio temporário após várias tentativas erradas (0 = liberado). */
-    fun lockRemainingMs(ctx: Context): Long = (p(ctx).getLong("lockedUntil", 0L) - System.currentTimeMillis()).coerceAtLeast(0L)
+    fun lockRemainingMs(ctx: Context): Long = LockPolicy.remaining(lockState(ctx), now())
 
     /** Remove a senha. Só é oferecido quando a senha não pode mais ser verificada (cofre ainda sem conteúdo). */
     fun reset(ctx: Context) {

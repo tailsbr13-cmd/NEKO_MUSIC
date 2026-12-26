@@ -7,7 +7,7 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [FavoriteEntity::class, PlaylistEntity::class, PlaylistSongEntity::class, PlayEntity::class], version = 2, exportSchema = false)
+@Database(entities = [FavoriteEntity::class, PlaylistEntity::class, PlaylistSongEntity::class, PlayEntity::class, SongIdentityEntity::class], version = 3, exportSchema = true)
 abstract class NekoDatabase : RoomDatabase() {
     abstract fun dao(): NekoDao
 
@@ -20,9 +20,16 @@ abstract class NekoDatabase : RoomDatabase() {
             }
         }
 
+        /** 2 -> 3: só ACRESCENTA a tabela de identidade das faixas; nenhum dado existente é alterado. */
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `song_identity` (`songKey` TEXT NOT NULL, `path` TEXT NOT NULL, `title` TEXT NOT NULL, `artist` TEXT NOT NULL, `durationMs` INTEGER NOT NULL, PRIMARY KEY(`songKey`))")
+            }
+        }
+
         @Volatile private var instance: NekoDatabase? = null
         fun get(ctx: Context): NekoDatabase = instance ?: synchronized(this) {
-            instance ?: Room.databaseBuilder(ctx.applicationContext, NekoDatabase::class.java, "neko.db").addMigrations(MIGRATION_1_2).build().also { instance = it }
+            instance ?: Room.databaseBuilder(ctx.applicationContext, NekoDatabase::class.java, "neko.db").addMigrations(MIGRATION_1_2, MIGRATION_2_3).build().also { instance = it }
         }
     }
 }
