@@ -21,7 +21,10 @@ android {
     testOptions { unitTests.isIncludeAndroidResources = true }   // testes de tela e banco rodam na JVM (Robolectric)
 }
 // Android usado pelos testes: baixado (e guardado em cache) pelo Gradle, em vez de pelo Robolectric durante a execução
-val robolectricAndroid: Configuration by configurations.creating
+// Um conjunto por versão: juntas, o Gradle ficaria só com a mais nova.
+val robolectricAndroid = listOf("14-robolectric-10818077-i7", "15-robolectric-12650502-i7").map {
+    configurations.detachedConfiguration(dependencies.create("org.robolectric:android-all-instrumented:$it")).apply { isTransitive = false }
+}
 val prepareRobolectric by tasks.registering(Copy::class) { from(robolectricAndroid); into(layout.buildDirectory.dir("robolectric")) }
 tasks.withType<Test>().configureEach {
     dependsOn(prepareRobolectric)
@@ -49,8 +52,6 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     testImplementation("org.robolectric:robolectric:4.14.1")
-    robolectricAndroid("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7") { isTransitive = false }
-    robolectricAndroid("org.robolectric:android-all-instrumented:15-robolectric-12650502-i7") { isTransitive = false }
     testImplementation("androidx.test:core:1.6.1")
     testImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
