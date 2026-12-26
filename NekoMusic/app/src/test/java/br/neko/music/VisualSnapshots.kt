@@ -78,6 +78,9 @@ class VisualSnapshots {
         fun show(name: String, ms: Long = 700, c: @Composable () -> Unit) { compose.runOnUiThread { screen = c; id++ }; step(50); repeat(8) { Thread.sleep(40); shadowOf(android.os.Looper.getMainLooper()).idle() }; compose.runOnUiThread { fill() }; step(ms); shot(name) }
         fun tap(text: String, name: String, ms: Long = 700) { compose.onAllNodesWithText(text)[0].performClick(); step(ms); shot(name) }
 
+        // espera a varredura inicial (vazia neste ambiente) terminar, para que ela não mude a primeira captura
+        val end = System.currentTimeMillis() + 15_000
+        while ((!vm.scanned.value || vm.scanning.value) && System.currentTimeMillis() < end) { Thread.sleep(30); shadowOf(android.os.Looper.getMainLooper()).idle() }
         val themes = Themes.permanent.map { it.id to { ThemeManager.preview(null); ThemeManager.setPermanent(it.id) } } + Themes.festive.map { it.spec.id to { ThemeManager.preview(it.spec.id) } }
         for ((t, apply) in themes) {
             compose.runOnUiThread { apply() }

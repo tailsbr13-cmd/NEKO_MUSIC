@@ -21,6 +21,9 @@ class AppLaunchTest {
         shadowOf(app).declareComponentUnbindable(android.content.ComponentName(app, br.neko.music.player.PlaybackService::class.java))
         shadowOf(app).grantPermissions(Manifest.permission.READ_MEDIA_AUDIO)
         if (!androidx.work.WorkManager.isInitialized()) androidx.work.WorkManager.initialize(app, androidx.work.Configuration.Builder().build())
-        Robolectric.buildActivity(MainActivity::class.java).use { it.setup(); it.recreate(); it.pause().stop() }
+        val saved = android.os.Bundle()
+        Robolectric.buildActivity(MainActivity::class.java).setup().saveInstanceState(saved).pause().stop().destroy()
+        // recriada pelo sistema, com o estado guardado
+        Robolectric.buildActivity(MainActivity::class.java).create(saved).start().restoreInstanceState(saved).resume().visible().pause().stop().destroy()
     }
 }
